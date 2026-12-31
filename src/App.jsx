@@ -1,6 +1,7 @@
 
 import { useState, useEffect, useRef } from "react";
 import { AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer, RadarChart, PolarGrid, PolarAngleAxis, Radar, BarChart, Bar, Cell } from "recharts";
+import { Settings as SettingsIcon, X as CloseIcon } from "lucide-react";
 import { Search, TrendingUp, TrendingDown, BarChart2, Briefcase, Bell, Activity, AlertTriangle, CheckCircle, Plus, Trash2, Home, Zap, Target, Shield, RefreshCw, Star, ChevronRight, Info, DollarSign, PieChart, ArrowUpRight, ArrowDownRight, Newspaper, SlidersHorizontal } from "lucide-react";
 
 const C = {
@@ -52,11 +53,57 @@ const TOP_MFS = [
 const EXCHANGES = ["NSE", "BSE", "NYSE", "NASDAQ", "MCX"];
 const HORIZONS = ["1 month", "3 months", "6 months", "1 year", "3 years", "5 years"];
 
+// ── API key ────────────────────────────────────────────────────────────
+// The key is never stored in source code. It comes from (1) the Settings
+// screen in the app (saved only on this phone), or (2) an optional
+// build-time secret VITE_ANTHROPIC_API_KEY (GitHub Actions secret).
+const KEY_STORAGE = "stockiq_anthropic_api_key";
+
+function getApiKey() {
+  try {
+    const saved = localStorage.getItem(KEY_STORAGE);
+    if (saved && saved.trim()) return saved.trim();
+  } catch (e) {}
+  return (import.meta.env.VITE_ANTHROPIC_API_KEY || "").trim();
+}
+
+function saveApiKey(k) {
+  try {
+    if (k && k.trim()) localStorage.setItem(KEY_STORAGE, k.trim());
+    else localStorage.removeItem(KEY_STORAGE);
+  } catch (e) {}
+}
+
+function requireApiKey() {
+  const k = getApiKey();
+  if (!k) {
+    const err = new Error("NO_API_KEY");
+    err.code = "NO_API_KEY";
+    throw err;
+  }
+  return k;
+}
+
+async function readClaudeResponse(resp) {
+  const data = await resp.json();
+  if (!resp.ok) {
+    const err = new Error((data && data.error && data.error.message) || ("HTTP " + resp.status));
+    err.code = resp.status === 401 ? "BAD_API_KEY" : "API_ERROR";
+    throw err;
+  }
+  return data;
+}
+
 async function callClaudeAnalysis(params) {
   const { symbol, type, amount, horizon, exchange } = params;
   const resp = await fetch("https://api.anthropic.com/v1/messages", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+   headers: {
+  "Content-Type": "application/json",
+  "x-api-key": requireApiKey(),
+  "anthropic-version": "2023-06-01",
+  "anthropic-dangerous-direct-browser-access": "true"
+},
     body: JSON.stringify({
       model: "claude-sonnet-4-20250514",
       max_tokens: 1000,
@@ -145,7 +192,7 @@ Use REALISTIC data for ${symbol} based on actual recent performance and market c
       }]
     })
   });
-  const data = await resp.json();
+  const data = await readClaudeResponse(resp);
   const raw = data.content.filter(b => b.type === "text").map(b => b.text).join("");
   const cleaned = raw.replace(/```json\n?|\n?```/g, "").trim();
   return JSON.parse(cleaned);
@@ -154,7 +201,12 @@ Use REALISTIC data for ${symbol} based on actual recent performance and market c
 async function getMarketNews() {
   const resp = await fetch("https://api.anthropic.com/v1/messages", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+   headers: {
+  "Content-Type": "application/json",
+  "x-api-key": requireApiKey(),
+  "anthropic-version": "2023-06-01",
+  "anthropic-dangerous-direct-browser-access": "true"
+},
     body: JSON.stringify({
       model: "claude-sonnet-4-20250514",
       max_tokens: 800,
@@ -173,7 +225,7 @@ async function getMarketNews() {
       }]
     })
   });
-  const data = await resp.json();
+  const data = await readClaudeResponse(resp);
   const raw = data.content.filter(b => b.type === "text").map(b => b.text).join("");
   return JSON.parse(raw.replace(/```json\n?|\n?```/g, "").trim());
 }
@@ -242,6 +294,10 @@ function StarRating({ n }) {
 
 export default function App() {
   const [tab, setTab] = useState("home");
+  const [keyOpen, setKeyOpen] = useState(false);
+  const [keyInput, setKeyInput] = useState("");
+  const [hasKey, setHasKey] = useState(() => !!getApiKey());
+  const [keyMsg, setKeyMsg] = useState("");
   const [aTab, setATab] = useState("technical");
   const [symbol, setSymbol] = useState("");
   const [assetType, setAssetType] = useState("stock");
@@ -295,7 +351,9 @@ export default function App() {
       setResult(data);
       setATab("technical");
     } catch (e) {
-      setError("Analysis failed. Check your symbol and try again.");
+      if (e.code === "NO_API_KEY") { setError("Add your Anthropic API key in Settings (gear icon, top right) first."); setKeyOpen(true); }
+      else if (e.code === "BAD_API_KEY") { setError("Your API key was refused. Check it in Settings."); setKeyOpen(true); }
+      else setError("Analysis failed. Check your symbol and try again.");
       console.error(e);
     }
     setLoading(false);
@@ -306,7 +364,10 @@ export default function App() {
     try {
       const data = await getMarketNews();
       setNews(data);
-    } catch (e) { console.error(e); }
+    } catch (e) {
+      console.error(e);
+      if (e.code === "NO_API_KEY" || e.code === "BAD_API_KEY") setKeyOpen(true);
+    }
     setNewsLoading(false);
   };
 
@@ -364,8 +425,38 @@ export default function App() {
         <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
           <div style={{ width: 8, height: 8, borderRadius: "50%", background: C.positive, animation: "pulse 2s infinite" }} />
           <span style={{ fontSize: 10, color: C.muted, fontFamily: "'Space Mono'" }}>LIVE</span>
+          <button aria-label="Settings" onClick={() => { setKeyInput(""); setKeyMsg(""); setKeyOpen(true); }} style={{ marginLeft: 6, background: "none", border: `1px solid ${hasKey ? C.border : C.warning}`, borderRadius: 10, padding: 6, color: hasKey ? C.muted : C.warning, cursor: "pointer", display: "flex" }}>
+            <SettingsIcon size={16} />
+          </button>
         </div>
       </div>
+
+      {/* SETTINGS: API KEY */}
+      {keyOpen && (
+        <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.7)", zIndex: 200, display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }} onClick={() => setKeyOpen(false)}>
+          <div onClick={e => e.stopPropagation()} style={{ width: "100%", maxWidth: 420, background: C.card, border: `1px solid ${C.borderBright}`, borderRadius: 16, padding: 18 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+              <div style={{ fontFamily: "'Syne', sans-serif", fontWeight: 700, fontSize: 16 }}>Settings</div>
+              <button aria-label="Close" onClick={() => setKeyOpen(false)} style={{ background: "none", border: "none", color: C.muted, cursor: "pointer" }}><CloseIcon size={18} /></button>
+            </div>
+            <div style={{ fontSize: 12, color: C.muted, marginBottom: 8, lineHeight: 1.5 }}>
+              Anthropic API key. It is saved only on this phone and sent only to api.anthropic.com.
+            </div>
+            <div style={{ fontSize: 12, color: hasKey ? C.positive : C.warning, marginBottom: 8 }}>
+              {hasKey ? "A key is set." : "No key set yet."}
+            </div>
+            <input type="password" autoComplete="off" value={keyInput} onChange={e => setKeyInput(e.target.value)} placeholder="Paste your API key"
+              style={{ width: "100%", padding: "10px 12px", background: C.bg, border: `1px solid ${C.border}`, borderRadius: 10, color: C.text, fontSize: 13, marginBottom: 10 }} />
+            {keyMsg && <div style={{ fontSize: 12, color: C.accent, marginBottom: 8 }}>{keyMsg}</div>}
+            <div style={{ display: "flex", gap: 8 }}>
+              <button onClick={() => { if (!keyInput.trim()) { setKeyMsg("Paste a key first."); return; } saveApiKey(keyInput); setKeyInput(""); setHasKey(!!getApiKey()); setKeyMsg("Saved."); setError(""); }}
+                style={{ flex: 1, padding: "10px 0", borderRadius: 10, border: "none", background: C.primary, color: "#fff", fontWeight: 700, cursor: "pointer" }}>Save</button>
+              <button onClick={() => { saveApiKey(""); setKeyInput(""); setHasKey(!!getApiKey()); setKeyMsg("Saved key removed from this phone."); }}
+                style={{ flex: 1, padding: "10px 0", borderRadius: 10, border: `1px solid ${C.border}`, background: "none", color: C.muted, fontWeight: 600, cursor: "pointer" }}>Remove</button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* HOME TAB */}
       {tab === "home" && (
